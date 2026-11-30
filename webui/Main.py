@@ -79,7 +79,7 @@ from app.utils.logging_utils import (
 )
 from app.utils import utils
 from app.utils.request_logging import trace_http_call
-from webui import video_library
+from webui import idea_bank, video_library
 
 st.set_page_config(
     page_title="MoneyPrinterTurbo",
@@ -10036,14 +10036,20 @@ def _render_generation_controls(
     return start_button
 
 
+def _use_idea_in_generator(subject_text: str):
+    st.session_state["pending_idea_subject"] = subject_text
+    st.session_state["active_page"] = "generate"
+    st.rerun()
+
+
 def _render_main_navigation():
-    """Navegação principal no topo entre Gerar Vídeo e Biblioteca de Vídeos."""
+    """Navegação principal no topo entre Gerar Vídeo, Ideias e Biblioteca de Vídeos."""
     current_page = st.session_state.get("active_page", "generate")
-    if current_page not in {"generate", "library"}:
+    if current_page not in {"generate", "ideas", "library"}:
         current_page = "generate"
         st.session_state["active_page"] = current_page
 
-    nav_cols = st.columns([1, 1, 4], gap="small")
+    nav_cols = st.columns([1.05, 0.9, 1.25, 2.8], gap="small")
     if nav_cols[0].button(
         "Gerar Vídeo",
         key="nav_page_generate",
@@ -10055,6 +10061,16 @@ def _render_main_navigation():
             st.session_state["active_page"] = "generate"
             st.rerun()
     if nav_cols[1].button(
+        "Ideias",
+        key="nav_page_ideas",
+        type="primary" if current_page == "ideas" else "secondary",
+        icon=":material/lightbulb:",
+        use_container_width=True,
+    ):
+        if current_page != "ideas":
+            st.session_state["active_page"] = "ideas"
+            st.rerun()
+    if nav_cols[2].button(
         "Biblioteca de Vídeos",
         key="nav_page_library",
         type="primary" if current_page == "library" else "secondary",
@@ -10088,6 +10104,13 @@ def _render_application():
         st.success(tr("Task Configuration Loaded"))
 
     active_page = _render_main_navigation()
+    if active_page == "ideas":
+        idea_bank.render_idea_bank(
+            on_use_idea_fn=_use_idea_in_generator,
+            library_tasks_fn=video_library.list_library_tasks,
+            default_language=config.ui.get("video_language") or "pt-BR",
+        )
+        return
     if active_page == "library":
         video_library.render_video_library(
             delete_task_fn=_delete_task,
@@ -10096,6 +10119,11 @@ def _render_application():
             active_task_ids=set(_active_generation_tasks().keys()),
         )
         return
+
+    pending_idea_subject = st.session_state.pop("pending_idea_subject", None)
+    if pending_idea_subject:
+        st.session_state["video_subject"] = pending_idea_subject
+        st.success("Tema carregado do Banco de Ideias! Revise ou clique para gerar o roteiro/vídeo.")
 
     with st.container(key="main_settings_grid"):
         panel = st.columns(4)

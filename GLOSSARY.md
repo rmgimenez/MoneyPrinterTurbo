@@ -33,3 +33,17 @@ _Avoid_: Soft delete, archive, video removal (when deleting the whole run)
 **Download Name**:
 The human-readable, accent-free hyphenated filename shared by a **Task**'s downloadable **Final Videos** and **SEO Description** text file, derived in priority order from its **SEO Description** title, topic, or opening **Script** sentence.
 _Avoid_: Raw filename, video.mp4, seo_description.txt
+
+### Ideation
+
+**Niche**:
+The broad subject area used to steer generation of relevant **Ideas**.
+_Avoid_: Category, topic (when referring to the broad subject area rather than a specific video)
+
+**Idea**:
+A candidate video concept stored before becoming a **Task**, containing a topic, an opening hook, a **Niche**, a format angle, and a status (`New` or `Used`).
+_Avoid_: Prompt, draft, task
+
+**Idea Bank**:
+The persistent catalog of saved **Ideas** where new topics are generated without repeating existing **Ideas** or **Tasks**, browsed, marked as used, sent to video generation, or removed.
+_Avoid_: Backlog, suggestion list

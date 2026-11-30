@@ -1881,6 +1881,175 @@ def load_task_seo_description(task_id: str) -> dict | None:
         return None
 
 
+IDEA_ANGLES = (
+    "Misto",
+    "Dica rápida",
+    "Curiosidade",
+    "Mito vs Verdade",
+    "Top 3",
+    "Erro comum",
+    "História curta",
+)
+
+
+def build_video_ideas_prompt(
+    niche: str,
+    angle: str = "Misto",
+    count: int = 6,
+    language: str = "pt-BR",
+    existing_topics: List[str] | None = None,
+) -> str:
+    clean_niche = _limit_social_text(niche, 300, "niche")
+    clean_angle = (angle or "Misto").strip() or "Misto"
+    count = max(1, min(15, int(count)))
+    lang = _normalize_social_language(language)
+
+    avoid_block = ""
+    if existing_topics:
+        trimmed = [
+            _limit_social_text(t, 120, "existing_topic")
+            for t in existing_topics[:40]
+            if str(t or "").strip()
+        ]
+        if trimmed:
+            bullet_list = "\n".join(f"- {item}" for item in trimmed)
+            avoid_block = (
+                "\n## Already Used Topics (DO NOT repeat or paraphrase these)\n"
+                f"{bullet_list}\n"
+            )
+
+    angle_rule = (
+        "Vary the format angles across the list (e.g., Dica rápida, Curiosidade, Mito vs Verdade, Top 3, Erro comum, História curta)."
+        if clean_angle.lower() in {"misto", "mixed", "auto"}
+        else f'Focus all ideas on this format angle: "{clean_angle}".'
+    )
+    lang_rule = (
+        "Write in the same language as the Niche."
+        if lang.lower() == DEFAULT_SOCIAL_LANGUAGE
+        else f"Write all fields in this language: {lang}."
+    )
+
+    return f"""
+# Role: Short-Video Viral Strategist (TikTok, Kwai, YouTube Shorts, Instagram Reels)
+
+## Goal
+Generate {count} fresh, high-retention short-video topic ideas for the given niche.
+
+## Constraints
+1. Respond ONLY with a single valid minified JSON array of {count} objects. No markdown, no code fences, no commentary.
+2. Each object must contain exactly these keys: "topic", "hook", "angle".
+3. "topic": a clear, specific video topic (at most 100 characters).
+4. "hook": a punchy 1-sentence opening line designed to grab attention in the first 3 seconds (at most 140 characters).
+5. "angle": short label of the format used (e.g. Dica rápida, Curiosidade, Mito vs Verdade, Top 3, Erro comum, História curta).
+6. {angle_rule}
+7. {lang_rule}
+8. Every idea must be concrete, distinct, and easy to turn into a 30-60 second short video.
+
+## Output Example
+[{{"topic":"...","hook":"...","angle":"Dica rápida"}}]
+
+## Context
+### Niche
+{clean_niche}
+{avoid_block}
+""".strip()
+
+
+def _parse_video_ideas(
+    response: str,
+    *,
+    default_angle: str = "Misto",
+    existing_topics: List[str] | None = None,
+) -> List[dict]:
+    data = None
+    try:
+        data = json.loads(_strip_code_fence(response))
+    except Exception:
+        data = _extract_embedded_json(response, "[")
+
+    if isinstance(data, dict) and isinstance(data.get("ideas"), list):
+        data = data["ideas"]
+
+    if not isinstance(data, list):
+        raise ValueError("video ideas response is not a JSON array")
+
+    seen = {
+        str(t).strip().lower()
+        for t in (existing_topics or [])
+        if str(t or "").strip()
+    }
+    ideas: List[dict] = []
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        topic = _clamp_text(entry.get("topic") or entry.get("title") or "", 120)
+        hook = _clamp_text(entry.get("hook") or "", 180)
+        angle = _clamp_text(entry.get("angle") or default_angle, 40) or default_angle
+        if not topic:
+            continue
+        key = topic.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        ideas.append({"topic": topic, "hook": hook, "angle": angle})
+
+    if not ideas:
+        raise ValueError("video ideas response contained no valid new ideas")
+
+    return ideas
+
+
+def generate_video_ideas(
+    niche: str,
+    angle: str = "Misto",
+    count: int = 6,
+    language: str = "pt-BR",
+    existing_topics: List[str] | None = None,
+    app_config=None,
+) -> List[dict]:
+    """Generate a batch of fresh short-video Ideas (topic + hook + angle) for a Niche."""
+    if not str(niche or "").strip():
+        raise ValueError("niche is required to generate video ideas")
+
+    prompt = build_video_ideas_prompt(
+        niche=niche,
+        angle=angle,
+        count=count,
+        language=language,
+        existing_topics=existing_topics,
+    )
+    logger.info(
+        f"generating video ideas: niche={niche!r}, angle={angle!r}, count={count}, language={language!r}"
+    )
+
+    last_error = None
+    for i in range(_max_retries):
+        try:
+            with _json_answer():
+                response = _generate_response(prompt, app_config=app_config)
+            if isinstance(response, str) and response.startswith("Error: "):
+                last_error = response
+                logger.error(f"failed to generate video ideas: {response}")
+                break
+            ideas = _parse_video_ideas(
+                response,
+                default_angle=angle,
+                existing_topics=existing_topics,
+            )
+            logger.success(f"generated {len(ideas)} video ideas for niche={niche!r}")
+            return ideas
+        except Exception as exc:
+            last_error = str(exc)
+            logger.warning(f"failed to parse video ideas: {last_error}")
+
+        if i < _max_retries - 1:
+            logger.warning(
+                f"failed to generate video ideas, trying again... {i + 1}"
+            )
+
+    raise RuntimeError(last_error or "failed to generate video ideas")
+
+
 if __name__ == "__main__":
     video_subject = "生命的意义是什么"
     script = generate_script(
