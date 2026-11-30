@@ -330,6 +330,11 @@ def render_video_library(
                         subject,
                         video_index + 1,
                         len(final_videos),
+                        task_id=task_id,
+                        task=task,
+                        seo_description=task.get("seo_description"),
+                        script=script_text,
+                        extension=os.path.splitext(video_path)[1].lstrip(".") or "mp4",
                     )
                     download_label = (
                         "Baixar Vídeo"

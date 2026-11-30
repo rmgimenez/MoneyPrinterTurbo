@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import webbrowser
 from collections.abc import Mapping
 from datetime import datetime
@@ -1284,20 +1285,102 @@ def _task_manager_label(processing_count):
     return f"{label} · {processing_count}"
 
 
-def _build_video_download_name(subject, index, total):
-    """根据视频主题生成跨平台安全的下载文件名。"""
-    safe_subject = _DOWNLOAD_FILENAME_INVALID_PATTERN.sub(" ", str(subject or ""))
-    safe_subject = re.sub(r"\s+", " ", safe_subject).strip(" .")[:80].rstrip(" .")
-    if not safe_subject:
-        safe_subject = "video"
-    # Win32 在识别设备名时会忽略扩展名前的尾随空格和句点。与背景音乐上传
-    # 的现有规则保持一致，避免 ``CON .topic`` 绕过保留名保护。
-    windows_basename = safe_subject.split(".", 1)[0].rstrip(" .").upper()
-    if windows_basename in _WINDOWS_RESERVED_FILENAMES:
-        safe_subject = f"_{safe_subject}"
+def _slugify_download_stem(text: str, max_length: int = 80) -> str:
+    """Convert free text into a clean, accent-free, hyphenated, cross-platform filename stem."""
+    cleaned = _DOWNLOAD_FILENAME_INVALID_PATTERN.sub(" ", str(text or ""))
+    normalized = unicodedata.normalize("NFKD", cleaned)
+    ascii_only = "".join(
+        ch for ch in normalized if not unicodedata.combining(ch)
+    )
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", ascii_only).strip("-").lower()
+    if len(slug) > max_length:
+        cut = slug[:max_length]
+        if "-" in cut and slug[max_length : max_length + 1] != "-":
+            trimmed = cut.rsplit("-", 1)[0]
+            if len(trimmed) >= max_length // 2:
+                cut = trimmed
+        slug = cut.strip("-")
+    if not slug:
+        return ""
+    if slug.upper() in _WINDOWS_RESERVED_FILENAMES:
+        slug = f"_{slug}"
+    return slug
 
+
+def _resolve_task_download_stem(
+    *,
+    task_id=None,
+    task=None,
+    subject=None,
+    seo_description=None,
+    script=None,
+) -> str:
+    """Resolve the descriptive download stem: SEO Title -> Task Topic -> First Script Sentence -> 'video'."""
+    seo = seo_description
+    if not isinstance(seo, Mapping) and isinstance(task, Mapping):
+        seo = task.get("seo_description")
+    if not isinstance(seo, Mapping) and task_id:
+        seo = llm.load_task_seo_description(task_id)
+
+    seo_title = str(seo.get("title") or "").strip() if isinstance(seo, Mapping) else ""
+    if seo_title:
+        stem = _slugify_download_stem(seo_title)
+        if stem:
+            return stem
+
+    resolved_subject = str(subject or "").strip()
+    resolved_script = str(script or "").strip()
+    if isinstance(task, Mapping):
+        if not resolved_subject:
+            resolved_subject = str(task.get("video_subject") or "").strip()
+        if not resolved_script:
+            resolved_script = str(
+                task.get("script") or task.get("video_script") or ""
+            ).strip()
+
+    if task_id and (not resolved_subject or resolved_subject == task_id or not resolved_script):
+        ctx_subject, ctx_script, _ = _load_task_seo_context(task_id, task=task)
+        if not resolved_subject or resolved_subject == task_id:
+            resolved_subject = ctx_subject
+        if not resolved_script:
+            resolved_script = ctx_script
+
+    if resolved_subject and resolved_subject != task_id:
+        stem = _slugify_download_stem(resolved_subject)
+        if stem:
+            return stem
+
+    if resolved_script:
+        first_sentence = llm._first_social_title_sentence(resolved_script)
+        stem = _slugify_download_stem(first_sentence)
+        if stem:
+            return stem
+
+    return "video"
+
+
+def _build_video_download_name(
+    subject,
+    index,
+    total,
+    *,
+    task_id=None,
+    task=None,
+    seo_description=None,
+    script=None,
+    extension="mp4",
+):
+    """Build a descriptive, accent-free hyphenated download filename for a Final Video."""
+    stem = _resolve_task_download_stem(
+        task_id=task_id,
+        task=task,
+        subject=subject,
+        seo_description=seo_description,
+        script=script,
+    )
+    ext = (extension or "mp4").lstrip(".").lower() or "mp4"
     suffix = f"-{index}" if total > 1 else ""
-    return f"{safe_subject}{suffix}.mp4"
+    return f"{stem}{suffix}.{ext}"
 
 
 def _render_task_table(filtered_tasks, key_prefix):
@@ -1517,10 +1600,13 @@ def _render_seo_description_panel(task_id, *, task=None, key_prefix="seo"):
                 use_container_width=True,
             )
             txt_content = llm.format_seo_description_text(seo_data)
+            seo_txt_filename = (
+                f"{_resolve_task_download_stem(task_id=task_id, task=task, seo_description=seo_data)}.txt"
+            )
             btn_cols[1].download_button(
-                "Baixar seo_description.txt",
+                "Baixar texto (.txt)",
                 data=txt_content.encode("utf-8"),
-                file_name=llm.SEO_DESCRIPTION_TXT_FILENAME,
+                file_name=seo_txt_filename,
                 mime="text/plain",
                 key=f"download_seo_{key_prefix}",
                 icon=":material/download:",
@@ -2374,6 +2460,9 @@ def _render_generation_task_snapshot(task_id, task):
                         task.get("video_subject"),
                         video_index + 1,
                         len(video_files),
+                        task_id=task_id,
+                        task=task,
+                        extension=os.path.splitext(url)[1].lstrip(".") or "mp4",
                     )
                     with open(url, "rb") as video_file:
                         st.download_button(

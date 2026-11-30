@@ -29,3 +29,7 @@ _Avoid_: Metadata, social post, caption (when referring to the whole package)
 **Task Deletion**:
 The permanent removal of a **Task** and all of its files (**Final Videos**, intermediate media, **Script**, and **SEO Description**) after explicit confirmation; disallowed while the **Task** is still running.
 _Avoid_: Soft delete, archive, video removal (when deleting the whole run)
+
+**Download Name**:
+The human-readable, accent-free hyphenated filename shared by a **Task**'s downloadable **Final Videos** and **SEO Description** text file, derived in priority order from its **SEO Description** title, topic, or opening **Script** sentence.
+_Avoid_: Raw filename, video.mp4, seo_description.txt
