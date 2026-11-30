@@ -37,8 +37,8 @@ def _has_keys(value):
     return any(isinstance(item, str) and item.strip() for item in values)
 
 
-def _claude_cli_available(configured_path):
-    command = configured_path or "claude"
+def _cli_available(configured_path, default_command):
+    command = configured_path or default_command
     return bool(
         shutil.which(command) or (configured_path and Path(configured_path).is_file())
     )
@@ -59,8 +59,13 @@ def configured_llm_providers(settings, oauth_status):
             if not oauth_status.get(provider.provider_id, False):
                 continue
         elif provider.provider_id == "claude_code":
-            if not _claude_cli_available(
-                _text(settings.get(provider.config_key("cli_path")))
+            if not _cli_available(
+                _text(settings.get(provider.config_key("cli_path"))), "claude"
+            ):
+                continue
+        elif provider.provider_id == "opencode":
+            if not _cli_available(
+                _text(settings.get(provider.config_key("cli_path"))), "opencode"
             ):
                 continue
         elif not provider.requires_api_key and not (

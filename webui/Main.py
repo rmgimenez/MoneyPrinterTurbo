@@ -78,6 +78,7 @@ from app.utils.logging_utils import (
 )
 from app.utils import utils
 from app.utils.request_logging import trace_http_call
+from webui import video_library
 
 st.set_page_config(
     page_title="MoneyPrinterTurbo",
@@ -1437,6 +1438,134 @@ def _render_task_manager_panel(tasks=None):
     _render_task_video_preview()
 
 
+def _load_task_seo_context(task_id, task=None):
+    subject = ""
+    script = ""
+    language = "auto"
+
+    if isinstance(task, Mapping):
+        subject = str(task.get("video_subject") or "").strip()
+        script = str(task.get("script") or task.get("video_script") or "").strip()
+        language = str(task.get("video_language") or "").strip() or "auto"
+
+    script_file = os.path.join(utils.task_dir(task_id), "script.json")
+    if os.path.isfile(script_file):
+        try:
+            with open(script_file, encoding="utf-8") as file:
+                payload = json.load(file)
+            if isinstance(payload, dict):
+                params_data = payload.get("params") or {}
+                if not subject:
+                    subject = str(
+                        params_data.get("video_subject") or payload.get("subject") or ""
+                    ).strip()
+                if not script:
+                    script = str(
+                        payload.get("script") or params_data.get("video_script") or ""
+                    ).strip()
+                if language == "auto":
+                    language = str(params_data.get("video_language") or "").strip() or "auto"
+        except Exception as exc:
+            logger.warning(f"failed to read script.json for SEO context ({task_id}): {exc}")
+
+    if not subject:
+        subject = str(st.session_state.get("video_subject") or "").strip()
+    if not script:
+        script = str(st.session_state.get("video_script") or "").strip()
+
+    return subject, script, language
+
+
+def _render_seo_description_panel(task_id, *, task=None, key_prefix="seo"):
+    if not task_id:
+        return
+
+    seo_data = None
+    if isinstance(task, Mapping) and isinstance(task.get("seo_description"), dict):
+        seo_data = task.get("seo_description")
+    if not seo_data:
+        seo_data = llm.load_task_seo_description(task_id)
+
+    with st.container(border=True):
+        st.markdown("##### Descrição SEO & Hashtags (TikTok, Kwai, YouTube Shorts, Instagram)")
+        if seo_data:
+            title_text = str(seo_data.get("title") or "").strip()
+            caption_text = str(seo_data.get("caption_with_hashtags") or "").strip()
+            if not caption_text:
+                description_text = str(seo_data.get("description") or "").strip()
+                hashtags_text = " ".join(
+                    str(tag) for tag in (seo_data.get("hashtags") or []) if tag
+                )
+                caption_text = (
+                    f"{description_text}\n\n{hashtags_text}".strip()
+                    if description_text and hashtags_text
+                    else (description_text or hashtags_text)
+                )
+
+            if title_text:
+                st.caption("Título (YouTube Shorts)")
+                st.code(title_text, language=None)
+            if caption_text:
+                st.caption("Descrição SEO + Hashtags (pronto para colar)")
+                st.code(caption_text, language=None)
+
+            btn_cols = st.columns([1, 1])
+            regenerate_clicked = btn_cols[0].button(
+                "Regenerar descrição SEO",
+                key=f"regen_seo_{key_prefix}",
+                icon=":material/refresh:",
+                use_container_width=True,
+            )
+            txt_content = llm.format_seo_description_text(seo_data)
+            btn_cols[1].download_button(
+                "Baixar seo_description.txt",
+                data=txt_content.encode("utf-8"),
+                file_name=llm.SEO_DESCRIPTION_TXT_FILENAME,
+                mime="text/plain",
+                key=f"download_seo_{key_prefix}",
+                icon=":material/download:",
+                on_click="ignore",
+                use_container_width=True,
+            )
+            trigger_generate = regenerate_clicked
+        else:
+            st.caption("Nenhuma descrição SEO gerada ainda para este vídeo.")
+            trigger_generate = st.button(
+                "Gerar descrição SEO & Hashtags",
+                key=f"gen_seo_{key_prefix}",
+                icon=":material/auto_awesome:",
+                use_container_width=True,
+            )
+
+        if trigger_generate:
+            subject, script, language = _load_task_seo_context(task_id, task=task)
+            if not subject and not script:
+                st.warning("Não foi possível encontrar o tema ou roteiro deste vídeo.")
+                return
+            with st.spinner("Gerando descrição SEO e hashtags..."):
+                try:
+                    new_seo = llm.generate_seo_description(
+                        video_subject=subject,
+                        video_script=script,
+                        language=language,
+                        max_hashtags=llm.SEO_DESCRIPTION_MAX_HASHTAGS,
+                    )
+                    txt_path, _ = llm.save_task_seo_description(task_id, new_seo)
+                    try:
+                        if sm.state.get_task(task_id):
+                            sm.state.update_task(
+                                task_id,
+                                seo_description=new_seo,
+                                seo_description_file=txt_path,
+                            )
+                    except Exception:
+                        pass
+                    st.rerun()
+                except Exception as exc:
+                    logger.warning(f"failed to generate SEO description in WebUI: {exc}")
+                    st.error(f"Erro ao gerar descrição SEO: {exc}")
+
+
 def _render_task_video_preview():
     # 无桌面部署下“播放”按钮的浏览器内回退：在任务面板底部渲染播放器。
     preview_file = st.session_state.get("task_preview_video_file")
@@ -1464,6 +1593,7 @@ def _render_task_video_preview():
         st.session_state.pop("task_preview_video_file", None)
         return
     st.video(preview_file)
+    _render_seo_description_panel(task_name, key_prefix=f"history_{task_name}")
 
 
 @st.fragment(run_every="2s")
@@ -2261,6 +2391,10 @@ def _render_generation_task_snapshot(task_id, task):
             f"failed to render generated video preview: task_id={task_id}, "
             f"video_files={video_files}, error={exc}"
         )
+
+    _render_seo_description_panel(
+        task_id, task=task, key_prefix=f"result_{task_id}"
+    )
 
     _render_generation_logs(task_id)
     if (
@@ -9813,6 +9947,37 @@ def _render_generation_controls(
     return start_button
 
 
+def _render_main_navigation():
+    """Navegação principal no topo entre Gerar Vídeo e Biblioteca de Vídeos."""
+    current_page = st.session_state.get("active_page", "generate")
+    if current_page not in {"generate", "library"}:
+        current_page = "generate"
+        st.session_state["active_page"] = current_page
+
+    nav_cols = st.columns([1, 1, 4], gap="small")
+    if nav_cols[0].button(
+        "Gerar Vídeo",
+        key="nav_page_generate",
+        type="primary" if current_page == "generate" else "secondary",
+        icon=":material/movie:",
+        use_container_width=True,
+    ):
+        if current_page != "generate":
+            st.session_state["active_page"] = "generate"
+            st.rerun()
+    if nav_cols[1].button(
+        "Biblioteca de Vídeos",
+        key="nav_page_library",
+        type="primary" if current_page == "library" else "secondary",
+        icon=":material/video_library:",
+        use_container_width=True,
+    ):
+        if current_page != "library":
+            st.session_state["active_page"] = "library"
+            st.rerun()
+    return st.session_state.get("active_page", "generate")
+
+
 def _render_application():
     """按固定顺序渲染顶部栏、弹窗、生成表单和任务结果。"""
     _render_top_bar()
@@ -9824,12 +9989,24 @@ def _render_application():
         st.success(tr("Settings Preset Imported"))
 
     restore_applied = _apply_pending_task_restore()
+    if restore_applied:
+        st.session_state["active_page"] = "generate"
     restore_candidate_id = st.session_state.get("task_restore_candidate_id")
     if restore_candidate_id:
         _render_task_restore_dialog(restore_candidate_id)
     restore_succeeded = st.session_state.pop("task_restore_succeeded", False)
     if restore_applied or restore_succeeded:
         st.success(tr("Task Configuration Loaded"))
+
+    active_page = _render_main_navigation()
+    if active_page == "library":
+        video_library.render_video_library(
+            delete_task_fn=_delete_task,
+            render_seo_panel_fn=_render_seo_description_panel,
+            build_download_name_fn=_build_video_download_name,
+            active_task_ids=set(_active_generation_tasks().keys()),
+        )
+        return
 
     with st.container(key="main_settings_grid"):
         panel = st.columns(4)

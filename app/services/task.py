@@ -1982,6 +1982,26 @@ def _run_pipeline(
         f"task {task_id} finished, generated {len(final_video_paths)} videos."
     )
 
+    # 6.5 Generate SEO description & hashtags (up to 5) and save alongside the video.
+    # Never fail the completed video task if this optional LLM call errors.
+    seo_description = None
+    seo_description_file = None
+    try:
+        seo_description = llm.generate_seo_description(
+            video_subject=params.video_subject or "",
+            video_script=video_script or "",
+            language=params.video_language or "auto",
+            max_hashtags=llm.SEO_DESCRIPTION_MAX_HASHTAGS,
+        )
+        seo_description_file, _ = llm.save_task_seo_description(
+            task_id, seo_description
+        )
+        logger.info(f"saved SEO description: {seo_description_file}")
+    except Exception as exc:
+        logger.warning(
+            f"failed to generate SEO description for task {task_id}: {exc}"
+        )
+
     # 7. 先完成视频生成任务，再按需提交跨平台发布。第三方上传可能耗时
     # 数分钟，不应阻塞视频结果返回，也不能反向影响已经生成的成片。
     cross_post_enabled = (
@@ -2012,6 +2032,8 @@ def _run_pipeline(
         "cross_post_error": None,
         "cross_post_owner": _cross_post_process_owner if should_cross_post else None,
         "warnings": generation_warnings or None,
+        "seo_description": seo_description,
+        "seo_description_file": seo_description_file,
     }
     sm.state.update_task(
         task_id, state=const.TASK_STATE_COMPLETE, progress=100, **kwargs

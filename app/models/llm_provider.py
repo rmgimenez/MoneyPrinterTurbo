@@ -677,6 +677,27 @@ LLM_PROVIDER_REGISTRY = (
         ),
     ),
     LLMProviderSpec(
+        "opencode_go",
+        "OpenCode Go",
+        api_key_url="https://opencode.ai/zen",
+        default_model="deepseek-v4.1-flash",
+        default_base_url="https://opencode.ai/zen/go/v1",
+    ),
+    LLMProviderSpec(
+        "opencode",
+        "OpenCode (Local CLI)",
+        adapter="opencode",
+        requires_api_key=False,
+        show_api_key=False,
+        requires_base_url=False,
+        show_base_url=False,
+        requires_model_name=False,
+        extra_fields=(
+            LLMProviderField("cli_path", "OpenCode CLI Path"),
+            LLMProviderField("timeout", "Timeout (seconds)", default_value="300"),
+        ),
+    ),
+    LLMProviderSpec(
         "oneapi",
         "OneAPI",
         api_key_url="https://github.com/songquanpeng/one-api",

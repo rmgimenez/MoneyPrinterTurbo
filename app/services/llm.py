@@ -733,6 +733,103 @@ def _generate_response(
 
             return _normalize_text_response(payload.get("result"), llm_provider)
 
+        if adapter == "opencode":
+            configured_cli = (extra_values.get("cli_path") or "").strip() or "opencode"
+            cli_path = shutil.which(configured_cli)
+            if not cli_path and os.path.isfile(configured_cli):
+                cli_path = configured_cli
+            if not cli_path:
+                raise ValueError(
+                    f"{llm_provider}: opencode CLI not found ('{configured_cli}'), "
+                    f"install it in the runtime or set "
+                    f"{provider.config_key('cli_path')} in the config.toml file."
+                )
+
+            try:
+                timeout_seconds = coerce_claude_code_timeout(
+                    extra_values.get("timeout"), provider.config_key("timeout")
+                )
+            except ValueError as timeout_error:
+                raise ValueError(f"{llm_provider}: {timeout_error}") from None
+
+            if request_timeout is not None:
+                timeout_seconds = min(timeout_seconds, request_timeout)
+
+            command = [
+                cli_path,
+                "run",
+                "--standalone",
+                "--archived",
+                "--format",
+                "json",
+            ]
+            if model_name:
+                command += ["--model", model_name]
+
+            framed_prompt = (
+                f"{CLAUDE_CODE_SYSTEM_PROMPT}\n"
+                "Do not call tools, do not inspect files, and do not append "
+                "verification, status, or risk notes.\n\n"
+                f"{prompt}"
+            )
+
+            logger.info(f"invoking opencode cli, model: {model_name or 'cli default'}")
+            with tempfile.TemporaryDirectory() as work_dir:
+                try:
+                    completed = subprocess.run(
+                        command,
+                        input=framed_prompt,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=timeout_seconds,
+                        cwd=work_dir,
+                    )
+                except subprocess.TimeoutExpired:
+                    raise Exception(
+                        f"[{llm_provider}] opencode cli timed out after "
+                        f"{timeout_seconds:.0f}s"
+                    )
+
+            stdout = (completed.stdout or "").strip()
+            text_parts = []
+            error_messages = []
+            for raw_line in stdout.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                event_type = event.get("type")
+                if event_type == "text":
+                    part = event.get("part")
+                    text = part.get("text") if isinstance(part, dict) else event.get("text")
+                    if isinstance(text, str) and text:
+                        text_parts.append(text)
+                elif event_type == "error":
+                    err = event.get("error") or event.get("message") or event
+                    error_messages.append(str(err))
+
+            if error_messages:
+                raise Exception(
+                    f'[{llm_provider}] returned an error response: "{"; ".join(error_messages)[:500]}"'
+                )
+
+            if completed.returncode != 0 and not text_parts:
+                detail = (completed.stderr or stdout or "").strip()
+                raise Exception(
+                    f"[{llm_provider}] opencode cli exited with code "
+                    f"{completed.returncode}: {detail[:500]}"
+                )
+
+            combined = "".join(text_parts)
+            return _normalize_text_response(combined, llm_provider)
+
         if adapter == "kimi_code":
             # Kimi 订阅（Plus+ 的 Kimi Code 权益）不签发按量 API Key，鉴权由
             # OAuth 设备授权完成：WebUI 引导用户在浏览器里一键确认，本地保存
@@ -824,10 +921,16 @@ def _generate_response(
             else:
                 raise Exception(f"[{llm_provider}] returned an empty response")
 
+        client_options = _sdk_transport_options(request_timeout, max_retries)
+        if llm_provider == "opencode_go":
+            client_options["default_headers"] = {
+                "x-opencode-session": f"mpt-{utils.get_uuid()}"
+            }
+
         client = sdk_client = OpenAI(
             api_key=api_key,
             base_url=base_url,
-            **_sdk_transport_options(request_timeout, max_retries),
+            **client_options,
         )
 
         if adapter == "openai_responses":
@@ -1575,6 +1678,207 @@ def generate_social_metadata(
 
     logger.warning("falling back to heuristic social metadata")
     return _fallback_social_metadata(video_subject, video_script, platform)
+
+
+SEO_DESCRIPTION_TITLE_MAX = 100
+SEO_DESCRIPTION_TEXT_MAX = 600
+SEO_DESCRIPTION_MAX_HASHTAGS = 5
+SEO_DESCRIPTION_TXT_FILENAME = "seo_description.txt"
+SEO_DESCRIPTION_JSON_FILENAME = "seo_description.json"
+
+
+def _compose_seo_caption_with_hashtags(description: str, hashtags: List[str]) -> str:
+    clean_description = (description or "").strip()
+    clean_tags = " ".join(tag for tag in hashtags if tag)
+    if clean_description and clean_tags:
+        return f"{clean_description}\n\n{clean_tags}"
+    return clean_description or clean_tags
+
+
+def build_seo_description_prompt(
+    video_subject: str,
+    video_script: str = "",
+    language: str = DEFAULT_SOCIAL_LANGUAGE,
+    max_hashtags: int = SEO_DESCRIPTION_MAX_HASHTAGS,
+) -> str:
+    video_subject = _limit_social_text(
+        video_subject, MAX_SOCIAL_SUBJECT_LENGTH, "video_subject"
+    )
+    video_script = _limit_social_text(
+        video_script, MAX_SOCIAL_SCRIPT_LENGTH, "video_script"
+    )
+    language_instruction = _social_language_instruction(language)
+
+    return f"""
+# Role: Short-Video SEO Copywriter (TikTok, Kwai, YouTube Shorts, Instagram Reels)
+
+## Goal
+Create a universal, SEO-optimized title, description, and hashtags for a short video so the creator can copy and paste directly to TikTok, Kwai, YouTube Shorts, and Instagram.
+
+## Constraints
+1. Respond ONLY with a single valid minified JSON object. No markdown, no code fences, no commentary.
+2. The JSON must contain exactly these keys: "title", "description", "hashtags".
+3. "title": a catchy, click-worthy SEO title with the main search keyword near the start, at most {SEO_DESCRIPTION_TITLE_MAX} characters.
+4. "description": a concise, engaging SEO description (2-4 short sentences, at most {SEO_DESCRIPTION_TEXT_MAX} characters) that naturally weaves in high-intent search keywords related to the topic and ends with a short call to action (e.g. like, comment, save, follow). Do NOT include hashtags inside "description".
+5. "hashtags": a JSON array of 3 to {max_hashtags} strings (NEVER more than {max_hashtags}). Mix broad discovery tags and specific niche SEO tags. Each must start with "#", contain no spaces, and be relevant to the topic.
+6. {language_instruction}
+
+## Output Example
+{{"title":"...","description":"...","hashtags":["#tag1","#tag2","#tag3","#tag4","#tag5"]}}
+
+## Context
+### Video Subject
+{video_subject}
+
+### Video Script
+{video_script}
+""".strip()
+
+
+def _parse_seo_description(
+    response: str, max_hashtags: int = SEO_DESCRIPTION_MAX_HASHTAGS
+) -> dict:
+    data = None
+    try:
+        data = json.loads(_strip_code_fence(response))
+    except Exception:
+        data = _extract_embedded_json(response, "{")
+
+    if not isinstance(data, dict):
+        raise ValueError("seo description response is not a JSON object")
+
+    title = _clamp_text(data.get("title", ""), SEO_DESCRIPTION_TITLE_MAX)
+    description = _clamp_text(
+        data.get("description") or data.get("caption") or "",
+        SEO_DESCRIPTION_TEXT_MAX,
+    )
+    hashtags = _normalize_hashtags(data.get("hashtags", []), max_hashtags)
+
+    if not title and not description:
+        raise ValueError("seo description response is missing both title and description")
+
+    return {
+        "title": title,
+        "description": description,
+        "hashtags": hashtags,
+        "caption_with_hashtags": _compose_seo_caption_with_hashtags(
+            description, hashtags
+        ),
+    }
+
+
+def generate_seo_description(
+    video_subject: str,
+    video_script: str = "",
+    language: str = DEFAULT_SOCIAL_LANGUAGE,
+    max_hashtags: int = SEO_DESCRIPTION_MAX_HASHTAGS,
+    app_config=None,
+) -> dict:
+    """
+    Generate a universal SEO title, description, and up to `max_hashtags` hashtags
+    ready to copy/paste into TikTok, Kwai, YouTube Shorts, and Instagram.
+    """
+    language = _normalize_social_language(language)
+    video_subject = _limit_social_text(
+        video_subject, MAX_SOCIAL_SUBJECT_LENGTH, "video_subject"
+    )
+    video_script = _limit_social_text(
+        video_script, MAX_SOCIAL_SCRIPT_LENGTH, "video_script"
+    )
+    prompt = build_seo_description_prompt(
+        video_subject=video_subject,
+        video_script=video_script,
+        language=language,
+        max_hashtags=max_hashtags,
+    )
+    logger.info(
+        f"generating SEO description: language={language}, max_hashtags={max_hashtags}"
+    )
+
+    last_error = None
+    for i in range(_max_retries):
+        try:
+            with _json_answer():
+                response = _generate_response(prompt, app_config=app_config)
+            if isinstance(response, str) and response.startswith("Error: "):
+                last_error = response
+                logger.error(f"failed to generate SEO description: {response}")
+                break
+            seo_data = _parse_seo_description(response, max_hashtags=max_hashtags)
+            logger.success(f"SEO description generated: {seo_data.get('title', '')}")
+            return seo_data
+        except Exception as e:
+            last_error = str(e)
+            logger.warning(f"failed to parse SEO description: {last_error}")
+
+        if i < _max_retries - 1:
+            logger.warning(
+                f"failed to generate SEO description, trying again... {i + 1}"
+            )
+
+    raise RuntimeError(last_error or "failed to generate SEO description")
+
+
+def format_seo_description_text(seo_data: dict) -> str:
+    title = str(seo_data.get("title") or "").strip()
+    caption_with_hashtags = str(seo_data.get("caption_with_hashtags") or "").strip()
+    if not caption_with_hashtags:
+        caption_with_hashtags = _compose_seo_caption_with_hashtags(
+            str(seo_data.get("description") or ""),
+            list(seo_data.get("hashtags") or []),
+        )
+    parts = []
+    if title:
+        parts.append(f"Título:\n{title}")
+    if caption_with_hashtags:
+        parts.append(f"Descrição + Hashtags:\n{caption_with_hashtags}")
+    return "\n\n".join(parts) + "\n"
+
+
+def save_task_seo_description(task_id: str, seo_data: dict) -> tuple[str, str]:
+    task_dir = utils.task_dir(task_id)
+    os.makedirs(task_dir, exist_ok=True)
+    txt_path = os.path.join(task_dir, SEO_DESCRIPTION_TXT_FILENAME)
+    json_path = os.path.join(task_dir, SEO_DESCRIPTION_JSON_FILENAME)
+
+    normalized = {
+        "title": str(seo_data.get("title") or "").strip(),
+        "description": str(seo_data.get("description") or "").strip(),
+        "hashtags": list(seo_data.get("hashtags") or [])[:SEO_DESCRIPTION_MAX_HASHTAGS],
+    }
+    normalized["caption_with_hashtags"] = _compose_seo_caption_with_hashtags(
+        normalized["description"], normalized["hashtags"]
+    )
+
+    with open(txt_path, "w", encoding="utf-8") as txt_file:
+        txt_file.write(format_seo_description_text(normalized))
+    with open(json_path, "w", encoding="utf-8") as json_file:
+        json.dump(normalized, json_file, ensure_ascii=False, indent=2)
+
+    return txt_path, json_path
+
+
+def load_task_seo_description(task_id: str) -> dict | None:
+    if not task_id:
+        return None
+    json_path = os.path.join(utils.task_dir(task_id), SEO_DESCRIPTION_JSON_FILENAME)
+    if not os.path.isfile(json_path):
+        return None
+    try:
+        with open(json_path, encoding="utf-8") as json_file:
+            data = json.load(json_file)
+        if not isinstance(data, dict):
+            return None
+        description = str(data.get("description") or "").strip()
+        hashtags = list(data.get("hashtags") or [])[:SEO_DESCRIPTION_MAX_HASHTAGS]
+        data["caption_with_hashtags"] = str(
+            data.get("caption_with_hashtags")
+            or _compose_seo_caption_with_hashtags(description, hashtags)
+        ).strip()
+        return data
+    except Exception as exc:
+        logger.warning(f"failed to load SEO description for task {task_id}: {exc}")
+        return None
 
 
 if __name__ == "__main__":
